@@ -1,0 +1,199 @@
+name: Reusable Security Quality Gate
+
+on:
+  workflow_call:
+    inputs:
+      ref:
+        description: "Exact git commit SHA or ref to test"
+        required: false
+        type: string
+        default: ""
+      release_tag:
+        description: "Optional release tag passed to release_gate.py --tag"
+        required: false
+        type: string
+        default: ""
+
+permissions:
+  contents: read
+
+jobs:
+  security-matrix:
+    name: ${{ matrix.os }} (Python ${{ matrix.python-version }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+        python-version: ["3.11", "3.12", "3.13"]
+
+    steps:
+      - name: Checkout exact ref
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.ref || github.sha }}
+
+      - name: Set up Python ${{ matrix.python-version }}
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+          cache: pip
+          cache-dependency-path: requirements.txt
+
+      - name: Create isolated venv and install pinned dependencies
+        shell: bash
+        run: |
+          python -m venv .venv
+          if [[ "$RUNNER_OS" == "Windows" ]]; then
+            VENV_PY=".venv/Scripts/python.exe"
+          else
+            VENV_PY=".venv/bin/python"
+          fi
+          "$VENV_PY" -m pip install --upgrade pip -q
+          "$VENV_PY" -m pip install -r requirements.txt -q
+          "$VENV_PY" -m pip install -q "pytest==9.2.0" "websockets==17.4"
+          "$VENV_PY" -c "from importlib.metadata import version; v=version('mcp'); assert v.startswith('1.'), v; print('mcp version:', v)"
+
+      - name: Compile all Python sources
+        shell: bash
+        run: |
+          if [[ "$RUNNER_OS" == "Windows" ]]; then VENV_PY=".venv/Scripts/python.exe"; else VENV_PY=".venv/bin/python"; fi
+          "$VENV_PY" -m py_compile *.py tools/*.py tests/*.py
+
+      - name: Run release gate validator
+        shell: bash
+        run: |
+          if [[ "$RUNNER_OS" == "Windows" ]]; then VENV_PY=".venv/Scripts/python.exe"; else VENV_PY=".venv/bin/python"; fi
+          if [[ -n "${{ inputs.release_tag }}" ]]; then
+            "$VENV_PY" release_gate.py --tag "${{ inputs.release_tag }}"
+          else
+            "$VENV_PY" release_gate.py
+          fi
+
+      - name: Linux-only script & POSIX guardrail checks
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          chmod +x *.sh
+          for s in *.sh; do
+            bash -n "$s"
+          done
+          .venv/bin/python -c '
+          import security
+          ok1, _ = security._command_stays_in_projects("cat /etc/passwd", ["/tmp/proj"])
+          assert not ok1
+          ok2, _ = security._command_stays_in_projects("ls ~/Desktop", ["/tmp/proj"])
+          assert not ok2
+          ok3, _ = security._command_stays_in_projects("ls /tmp/proj/src", ["/tmp/proj"])
+          assert ok3
+          ok4, _ = security._command_stays_in_projects("curl https://example.com > /dev/null", ["/tmp/proj"])
+          assert ok4
+          print("POSIX_CI_GUARDRAILS_OK")
+          '
+
+      - name: Report skipped Linux-only checks on Windows
+        if: runner.os != 'Linux'
+        shell: bash
+        run: |
+          echo "SKIPPED_PLATFORM_SUITE: Linux bash/POSIX checks skipped on ${{ runner.os }}"
+
+      - name: Windows-only PowerShell AST checks
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          foreach ($f in Get-ChildItem -Filter *.ps1) {
+            $errs = $null
+            [System.Management.Automation.Language.Parser]::ParseFile($f.FullName, [ref]$null, [ref]$errs) | Out-Null
+            if ($errs -and $errs.Count -gt 0) {
+              Write-Error "PowerShell syntax error in $($f.Name)"
+              exit 1
+            }
+          }
+          Write-Output "POWERSHELL_AST_OK"
+
+      - name: Report skipped Windows-only checks on Linux
+        if: runner.os != 'Windows'
+        shell: bash
+        run: |
+          echo "SKIPPED_PLATFORM_SUITE: Windows PowerShell AST checks skipped on ${{ runner.os }}"
+
+      - name: Run core, M7, and security isolated suites
+        shell: bash
+        run: |
+          if [[ "$RUNNER_OS" == "Windows" ]]; then VENV_PY=".venv/Scripts/python.exe"; else VENV_PY=".venv/bin/python"; fi
+          for suite in \
+            tests/test_release_gate.py \
+            tests/test_platform_os.py \
+            tests/test_tailscale_isolation.py \
+            tests/test_process_supervisor.py \
+            tests/test_file_writing_compat.py \
+            tests/test_linux_parity.py \
+            tests/test_doctor.py \
+            tests/test_restart_resilience.py \
+            tests/test_package1_fresh_install.py \
+            tests/test_egress_proxy_http.py \
+            tests/test_egress_proxy_resource.py \
+            tests/test_phase0_security.py \
+            tests/test_phase8_context.py \
+            tests/test_symlink_junction_containment.py \
+            tests/test_dns_rebinding.py; do
+            echo "=== Running $suite ==="
+            "$VENV_PY" -u "$suite"
+          done
+
+      - name: Run isolated legacy integration suites
+        shell: bash
+        run: |
+          if [[ "$RUNNER_OS" == "Windows" ]]; then VENV_PY=".venv/Scripts/python.exe"; else VENV_PY=".venv/bin/python"; fi
+          for suite in \
+            tests/test_auth.py \
+            tests/test_tools.py \
+            tests/test_guardrails.py \
+            tests/test_phase3.py \
+            tests/test_phase4.py \
+            tests/test_phase5.py \
+            tests/test_phase6a.py \
+            tests/test_phase6b.py \
+            tests/test_phase7.py; do
+            echo "=== Running $suite ==="
+            "$VENV_PY" -u "$suite"
+          done
+
+  browser-ssrf:
+    name: Browser SSRF (${{ matrix.os }}, Python 3.12)
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+
+    steps:
+      - name: Checkout exact ref
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.ref || github.sha }}
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: requirements.txt
+
+      - name: Install dependencies and Playwright Chromium
+        shell: bash
+        run: |
+          python -m venv .venv
+          if [[ "$RUNNER_OS" == "Windows" ]]; then VENV_PY=".venv/Scripts/python.exe"; else VENV_PY=".venv/bin/python"; fi
+          "$VENV_PY" -m pip install --upgrade pip -q
+          "$VENV_PY" -m pip install -r requirements.txt -q
+          "$VENV_PY" -m pip install -q "pytest==9.2.0" "websockets==17.4"
+          "$VENV_PY" -m playwright install chromium
+
+      - name: Run browser SSRF runtime suite
+        shell: bash
+        run: |
+          if [[ "$RUNNER_OS" == "Windows" ]]; then VENV_PY=".venv/Scripts/python.exe"; else VENV_PY=".venv/bin/python"; fi
+          "$VENV_PY" -m pytest tests/test_browser_ssrf_runtime.py -v

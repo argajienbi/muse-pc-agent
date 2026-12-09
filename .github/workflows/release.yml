@@ -1,0 +1,200 @@
+name: Release Assets
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag to attach assets to (defaults to latest v* tag)"
+        required: false
+        default: ""
+
+permissions:
+  contents: read
+
+jobs:
+  resolve:
+    name: Resolve Tag & Commit SHA
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    outputs:
+      tag: ${{ steps.resolve_tag.outputs.tag }}
+      prerelease: ${{ steps.resolve_tag.outputs.prerelease }}
+      commit_sha: ${{ steps.resolve_tag.outputs.commit_sha }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Resolve release tag & exact commit SHA
+        id: resolve_tag
+        shell: bash
+        run: |
+          TAG="${{ inputs.tag }}"
+          if [ -z "$TAG" ]; then
+            if [[ "${GITHUB_REF}" == refs/tags/* ]]; then
+              TAG="${GITHUB_REF_NAME}"
+            else
+              TAG="$(git describe --tags --match 'v*' --abbrev=0)"
+            fi
+          fi
+          COMMIT_SHA="$(git rev-list -n 1 "$TAG")"
+          if [ -z "$COMMIT_SHA" ]; then
+            echo "ERROR: Could not resolve commit SHA for tag $TAG" >&2
+            exit 1
+          fi
+          PRE="false"
+          if [[ "$TAG" == *-rc* || "$TAG" == *-alpha* || "$TAG" == *-beta* ]]; then
+            PRE="true"
+          fi
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          echo "prerelease=$PRE" >> "$GITHUB_OUTPUT"
+          echo "commit_sha=$COMMIT_SHA" >> "$GITHUB_OUTPUT"
+          echo "Resolved $TAG -> $COMMIT_SHA (prerelease=$PRE)"
+
+      - name: Set up Python 3.12 for release gate check
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Verify release gate policy on exact tag commit
+        shell: bash
+        run: |
+          git checkout --detach "${{ steps.resolve_tag.outputs.commit_sha }}"
+          python release_gate.py --tag "${{ steps.resolve_tag.outputs.tag }}"
+
+  security_gate:
+    name: Full Security & Cross-Platform Gate
+    needs: [resolve]
+    uses: ./.github/workflows/security-gate.yml
+    with:
+      ref: ${{ needs.resolve.outputs.commit_sha }}
+      release_tag: ${{ needs.resolve.outputs.tag }}
+
+  release:
+    name: Build & Attach Installer Assets
+    needs: [resolve, security_gate]
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout exact verified commit SHA
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.resolve.outputs.commit_sha }}
+          fetch-depth: 0
+
+      - name: Verify checkout matches gated commit SHA
+        shell: bash
+        run: |
+          ACTUAL_SHA="$(git rev-parse HEAD)"
+          EXPECTED_SHA="${{ needs.resolve.outputs.commit_sha }}"
+          if [[ "$ACTUAL_SHA" != "$EXPECTED_SHA" ]]; then
+            echo "ERROR: HEAD ($ACTUAL_SHA) != verified commit_sha ($EXPECTED_SHA)" >&2
+            exit 1
+          fi
+          echo "Verified release commit SHA: $ACTUAL_SHA"
+
+      - name: Prepare tagged release archives, installers, wrapper & SHA256SUMS.txt
+        shell: bash
+        run: |
+          TAG="${{ needs.resolve.outputs.tag }}"
+          PREFIX="muse-pc-agent-${TAG}"
+          mkdir -p dist
+
+          git archive --format=tar.gz --prefix="${PREFIX}/" -o "dist/${PREFIX}.tar.gz" HEAD
+          git archive --format=zip    --prefix="${PREFIX}/" -o "dist/${PREFIX}.zip" HEAD
+
+          cp install.ps1 dist/install-windows.ps1
+          cp install.sh dist/install-linux.sh
+          chmod +x dist/install-linux.sh
+
+          cat > dist/install-windows.bat << 'EOF'
+          @echo off
+          setlocal EnableExtensions
+          set "REL_TAG=__TAG__"
+          if not "%~1"=="" set "REL_TAG=%~1"
+          set "BASE_URL=https://github.com/__GITHUB_REPO__/releases/download/%REL_TAG%"
+          echo === Muse PC Agent - Verified Windows Installer (%REL_TAG%) ===
+          powershell -NoProfile -ExecutionPolicy Bypass -Command "$ErrorActionPreference='Stop'; $tag=$env:REL_TAG; if(-not ($tag -match '^v\d+\.\d+\.\d+(?:-(?:rc|alpha|beta)\.\d+)?$')){throw 'Invalid tag'}; $tmp=Join-Path ([IO.Path]::GetTempPath()) ('gpa_boot_'+[Guid]::NewGuid().ToString('N')); New-Item -ItemType Directory -Force -Path $tmp | Out-Null; try { $sums=Join-Path $tmp 'SHA256SUMS.txt'; $inst=Join-Path $tmp 'install-windows.ps1'; Invoke-WebRequest -Uri ($env:BASE_URL+'/SHA256SUMS.txt') -OutFile $sums -UseBasicParsing; Invoke-WebRequest -Uri ($env:BASE_URL+'/install-windows.ps1') -OutFile $inst -UseBasicParsing; $lines=Get-Content $sums | Where-Object { $_ -match '^[0-9a-f]{64}\s+\*?install-windows\.ps1$' }; if($lines.Count -ne 1){throw 'Manifest entry missing or duplicated'}; $exp=$lines[0].Split(' ',[StringSplitOptions]::RemoveEmptyEntries)[0].ToLowerInvariant(); $act=(Get-FileHash $inst -Algorithm SHA256).Hash.ToLowerInvariant(); if($act -ne $exp){throw ('Checksum mismatch for install-windows.ps1: '+$act+' != '+$exp)}; & $inst -Tag $tag } finally { Remove-Item -Recurse -Force -ErrorAction SilentlyContinue $tmp }"
+          set "RC=%ERRORLEVEL%"
+          echo.
+          if not "%RC%"=="0" (
+            echo Installation aborted with error code %RC%.
+          )
+          pause
+          exit /b %RC%
+          EOF
+          sed -i "s|__TAG__|${TAG}|g; s|__GITHUB_REPO__|${GITHUB_REPOSITORY}|g" dist/install-windows.bat
+          sed -i 's/$/\r/' dist/install-windows.bat
+
+          (
+            cd dist
+            LC_ALL=C sha256sum \
+              "${PREFIX}.tar.gz" \
+              "${PREFIX}.zip" \
+              "install-linux.sh" \
+              "install-windows.bat" \
+              "install-windows.ps1" | LC_ALL=C sort -k2 > SHA256SUMS.txt
+          )
+          cat dist/SHA256SUMS.txt
+
+          cat > dist/release-header.md << EOF
+          ### Verified Install (Release \`${TAG}\`)
+
+          All installers and source archives are pinned to \`${TAG}\` and verified against \`SHA256SUMS.txt\` before execution.
+
+          - **Windows (PowerShell — Download, Verify SHA-256, then Run):**
+            \`\`\`powershell
+            \$tag = "${TAG}"; \$base = "https://github.com/${GITHUB_REPOSITORY}/releases/download/\$tag"
+            \$tmp = New-Item -ItemType Directory -Force (Join-Path \$env:TEMP ("gpa_" + [Guid]::NewGuid().ToString("N")))
+            Invoke-WebRequest "\$base/SHA256SUMS.txt" -OutFile "\$tmp\SHA256SUMS.txt" -UseBasicParsing
+            Invoke-WebRequest "\$base/install-windows.ps1" -OutFile "\$tmp\install-windows.ps1" -UseBasicParsing
+            \$exp = ((Get-Content "\$tmp\SHA256SUMS.txt" | Where-Object { \$_ -match 'install-windows\.ps1$' }) -split '\s+')[0].ToLowerInvariant()
+            if ((Get-FileHash "\$tmp\install-windows.ps1" -Algorithm SHA256).Hash.ToLowerInvariant() -ne \$exp) { throw "Checksum mismatch!" }
+            powershell -NoProfile -ExecutionPolicy Bypass -File "\$tmp\install-windows.ps1" -Tag \$tag
+            \`\`\`
+          - **Windows Wrapper**: Download \`install-windows.bat\` and \`SHA256SUMS.txt\` from **Assets** below (wrapper verifies \`install-windows.ps1\` against \`SHA256SUMS.txt\` before running).
+          - **Linux / VPS (Bash — Download, Verify SHA-256, then Run):**
+            \`\`\`bash
+            TAG="${TAG}"; BASE="https://github.com/${GITHUB_REPOSITORY}/releases/download/\${TAG}"
+            TMP="\$(mktemp -d)" && curl -fsSL "\$BASE/SHA256SUMS.txt" -o "\$TMP/SHA256SUMS.txt" && curl -fsSL "\$BASE/install-linux.sh" -o "\$TMP/install-linux.sh"
+            (cd "\$TMP" && grep ' install-linux\.sh$' SHA256SUMS.txt | sha256sum -c -) && bash "\$TMP/install-linux.sh" --tag "\$TAG"
+            rm -rf "\$TMP"
+            \`\`\`
+
+          > **Note:** \`SHA256SUMS.txt\` provides integrity verification for assets within this release, not independent cryptographic publisher signing (Sigstore/GPG signing is deferred).
+          EOF
+
+      - name: Create or update GitHub Release with Assets
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        shell: bash
+        run: |
+          TAG="${{ needs.resolve.outputs.tag }}"
+          PREFIX="muse-pc-agent-${TAG}"
+          PRE_FLAG=""
+          if [[ "${{ needs.resolve.outputs.prerelease }}" == "true" ]]; then
+            PRE_FLAG="--prerelease"
+          fi
+          ASSETS=(
+            "dist/SHA256SUMS.txt"
+            "dist/${PREFIX}.tar.gz"
+            "dist/${PREFIX}.zip"
+            "dist/install-windows.bat"
+            "dist/install-windows.ps1"
+            "dist/install-linux.sh"
+          )
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" "${ASSETS[@]}" --clobber
+          else
+            gh release create "$TAG" "${ASSETS[@]}" \
+              --title "$TAG - Muse Agent" \
+              --generate-notes \
+              --notes-file dist/release-header.md \
+              $PRE_FLAG
+          fi

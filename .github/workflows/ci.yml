@@ -1,0 +1,17 @@
+name: Cross-Platform CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  security-gate:
+    name: Security & Cross-Platform Gate
+    uses: ./.github/workflows/security-gate.yml
+    with:
+      ref: ${{ github.sha }}
