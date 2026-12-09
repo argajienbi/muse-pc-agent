@@ -1,0 +1,43 @@
+.venv/
+__pycache__/
+*.pyc
+logs/*.log
+logs/state.json
+logs/heartbeat.json
+logs/runtime.json
+logs/watchdog-state.json
+logs/jobs.json
+logs/clipboard-history.json
+logs/_test*.txt
+shots/*.png
+shots/*.jpg
+shots/*.jpeg
+graphify-out/
+approvals/
+undo/
+exports/
+public-url.txt
+config.json
+mcp_servers.json
+memory.md
+AGENT_RULES.md
+GEMINI.md
+prompts.json
+tasks.json
+templates.json
+profiles.json
+
+# NEVER commit shared secrets or admin tokens
+secret-token.txt
+admin-token.txt
+admin-totp.txt
+
+# Local design source files
+*.figcraft
+
+# Runtime integrity key (generated at runtime)
+logs/task-integrity.key
+logs/server.pid
+logs/.graceful-stop-*
+config.json.backup_v1_*
+config.json.corrupt.*
