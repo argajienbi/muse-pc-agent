@@ -1,0 +1,88 @@
+name: Bug Report
+description: Report a bug or unexpected behavior in Muse PC Agent
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thank you for reporting an issue!
+        **Security Notice:** Before submitting, please review any diagnostic output or logs you attach and **NEVER** include `secret-token.txt`, `admin-token.txt`, `admin-totp.txt`, `memory.md`, `AGENT_RULES.md`, `prompts.json`, raw API keys, passwords, or private tokens.
+
+  - type: input
+    id: version
+    attributes:
+      label: Agent Version
+      description: Check your `VERSION` file or run `doctor.py --bundle`.
+      placeholder: "e.g., v1.6.0"
+    validations:
+      required: true
+
+  - type: dropdown
+    id: os
+    attributes:
+      label: Operating System
+      options:
+        - Windows 11
+        - Windows 10
+        - Linux (Ubuntu / Debian / Mint)
+        - Linux (Other)
+    validations:
+      required: true
+
+  - type: dropdown
+    id: transport
+    attributes:
+      label: MCP Transport
+      options:
+        - Streamable HTTP (/mcp)
+        - stdio
+        - Other
+    validations:
+      required: true
+
+  - type: dropdown
+    id: tailscale_mode
+    attributes:
+      label: Tailscale Exposure Mode
+      options:
+        - private (Tailscale Serve)
+        - public (Tailscale Funnel)
+        - none (Localhost only)
+        - Cloudflare Quick Tunnel
+    validations:
+      required: true
+
+  - type: textarea
+    id: description
+    attributes:
+      label: Describe the Bug
+      description: Clear and concise description of what happened.
+    validations:
+      required: true
+
+  - type: textarea
+    id: reproduction
+    attributes:
+      label: Steps to Reproduce
+      placeholder: |
+        1. Start agent with ...
+        2. Run tool ...
+        3. Observe error ...
+    validations:
+      required: true
+
+  - type: textarea
+    id: expected_actual
+    attributes:
+      label: Expected vs Actual Behavior
+    validations:
+      required: true
+
+  - type: textarea
+    id: diagnostics
+    attributes:
+      label: Redacted Diagnostic Bundle Excerpt (Optional)
+      description: |
+        Run `python doctor.py --bundle` (or `start.ps1 -Bundle` / `./start.sh --bundle`), **review the generated JSON file**, and paste only the relevant redacted sections here. Never paste raw tokens or secrets.
+      render: json
