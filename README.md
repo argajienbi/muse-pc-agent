@@ -8,6 +8,8 @@ An **MCP (Model Context Protocol) server + offline-first Local Admin Dashboard**
 
 > **Attribution:** Diadaptasi dari [AmajinXLab/gemini-pc-agent](https://github.com/AmajinXLab/gemini-pc-agent) v1.6.0 (MIT) — rebrand untuk Muse; logic, security, dan guardrails dipertahankan apa adanya.
 
+> **Panduan Bahasa Indonesia:** [Cara pasang langkah demi langkah](docs/PANDUAN-PASANG-ID.md) — dari syarat, setup Tailscale, pengaturan izin, menyambungkan Muse, sampai pemecahan masalah yang paling sering terjadi.
+
 ```
 Muse (MCP client)                          Your Browser (localhost ONLY)
         │  HTTPS + Bearer token (API key)            │  http://127.0.0.1:8768
